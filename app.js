@@ -1,55 +1,25 @@
+import { Muxer, ArrayBufferTarget } from 'https://cdn.jsdelivr.net/npm/mp4-muxer@5/+esm';
+
 const $ = (id) => document.getElementById(id);
+const state = { file: null, srcW: 0, srcH: 0, duration: 0, res: '4k', fps: 60, sharpness: 35, device: null, busy: false, outputUrl: null };
+const RES_MAP = { '4k': { w: 3840, h: 2160, label: '4K' }, '8k': { w: 7680, h: 4320, label: '8K' } };
+const vid = $('previewVideo');
 
-const state = {
-  file: null,
-  type: null, // 'image' | 'video'
-  srcW: 0,
-  srcH: 0,
-  duration: 0,
-  res: '4k',
-  fps: 60,
-  sharpness: 35,
-  device: null,
-  busy: false,
-  outputUrl: null,
-};
-
-const RES_MAP = {
-  '4k': { w: 3840, h: 2160, label: '4K (3840×2160)' },
-  '8k': { w: 7680, h: 4320, label: '8K (7680×4320)' },
-};
-
-// 1. Detect real device hardware specs & compute speed factor
+// ---------- Device detection ----------
 function detectDevice() {
   const cores = navigator.hardwareConcurrency || 4;
   const ram = navigator.deviceMemory || (cores >= 8 ? 8 : 4);
   const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-
   let gpu = 'Integrated GPU';
   try {
     const gl = document.createElement('canvas').getContext('webgl');
     const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
-    if (ext) {
-      gpu = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)
-        .replace(/ANGLE \(|, Direct3D.*|\)/g, '')
-        .trim();
-    }
+    if (ext) gpu = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL).replace(/ANGLE \(|, Direct3D.*|\)/g, '').trim();
   } catch {}
-
-  const isDedicated = /RTX|GTX|Radeon RX|Apple M[1-4]|Arc/i.test(gpu);
-  // Higher score = faster device
-  let score = cores * 1.1 + ram * 0.9 + (isDedicated ? 10 : 0) - (isMobile ? 4 : 0);
-  score = Math.max(4, Math.min(32, score));
-
-  let tier = 'Standard';
-  if (score >= 20) tier = 'High-End';
-  else if (score <= 10) tier = 'Mobile / Entry';
-
-  // Speed multiplier: lower = faster processing time
-  const timeMultiplier = Number((18 / score).toFixed(2));
-
-  state.device = { cores, ram, gpu, isMobile, tier, timeMultiplier };
-
+  const dedicated = /RTX|GTX|Radeon RX|Apple M\d|Arc/i.test(gpu);
+  const score = Math.max(4, Math.min(32, cores * 1.1 + ram * 0.9 + (dedicated ? 10 : 0) - (isMobile ? 4 : 0)));
+  const tier = score >= 20 ? 'High-End' : score <= 10 ? 'Mobile / Entry' : 'Standard';
+  state.device = { cores, ram, gpu, isMobile, tier, mult: 18 / score };
   $('specCpu').textContent = `${cores} cores`;
   $('specRam').textContent = `${ram} GB`;
   $('specGpu').textContent = gpu.slice(0, 24);
@@ -59,32 +29,22 @@ function detectDevice() {
 }
 
 function estimateSeconds() {
-  if (!state.device) return 0;
-  const resFactor = state.res === '8k' ? 2.8 : 1.0;
-  const dur = Math.min(state.duration || 5, 60);
-  const fpsFactor = state.fps / 30;
-  return Math.max(2, Math.round(dur * 0.9 * resFactor * fpsFactor * state.device.timeMultiplier));
+  const frames = Math.min(state.duration || 5, 600) * state.fps;
+  const px = state.res === '8k' ? 4 : 1;
+  return Math.max(2, Math.round(frames * 0.03 * px * state.device.mult));
 }
-
 function updateEstimate() {
-  const sec = estimateSeconds();
-  $('specEst').textContent = state.file ? `~${sec}s` : `~${sec}s (est)`;
+  const s = estimateSeconds();
+  $('specEst').textContent = s > 90 ? `~${Math.round(s / 60)} min` : `~${s}s`;
 }
 
-// 2. File handling (Video only)
+// ---------- File handling ----------
 function handleFile(file) {
-  if (!file) return;
-  if (!file.type.startsWith('video/')) return alert('Please select a video file (MP4, WebM, MOV).');
-
+  if (!file || !file.type.startsWith('video/')) return alert('Please select a video file (MP4, WebM, MOV).');
   clearOutput();
   state.file = file;
-  state.type = 'video';
-
-  const url = URL.createObjectURL(file);
   $('dropContent').classList.add('hidden');
   $('mediaStage').classList.remove('hidden');
-
-  const vid = $('previewVideo');
   vid.onloadedmetadata = () => {
     state.srcW = vid.videoWidth;
     state.srcH = vid.videoHeight;
@@ -93,29 +53,23 @@ function handleFile(file) {
     $('upscaleBtn').disabled = false;
     updateEstimate();
   };
-  vid.src = url;
+  vid.src = URL.createObjectURL(file);
 }
-
 function clearOutput() {
   if (state.outputUrl) URL.revokeObjectURL(state.outputUrl);
   state.outputUrl = null;
   $('statusBox').classList.add('hidden');
   $('resultBar').classList.add('hidden');
 }
-
 function resetAll() {
   clearOutput();
   state.file = null;
-  state.type = null;
   $('fileInput').value = '';
-  $('previewVideo').src = '';
+  vid.removeAttribute('src');
   $('mediaStage').classList.add('hidden');
   $('dropContent').classList.remove('hidden');
   $('upscaleBtn').disabled = true;
-  updateEstimate();
 }
-
-// 3. Real client-side upscaling + device-paced progress
 function setProgress(pct, text, sub) {
   $('statusBox').classList.remove('hidden');
   $('progressFill').style.width = `${pct}%`;
@@ -124,122 +78,237 @@ function setProgress(pct, text, sub) {
   if (sub !== undefined) $('statusSub').textContent = sub;
 }
 
-function getTargetDims(srcW, srcH, targetKey) {
-  const max = RES_MAP[targetKey];
-  const ratio = Math.min(max.w / srcW, max.h / srcH);
-  // Upscale to fit target 4K/8K bounding box while preserving aspect ratio
-  return {
-    w: Math.round(srcW * ratio),
-    h: Math.round(srcH * ratio),
-  };
+// ---------- Helpers ----------
+const even = (n) => Math.round(n / 2) * 2;
+function targetDims() {
+  const m = RES_MAP[state.res];
+  const r = Math.min(m.w / state.srcW, m.h / state.srcH);
+  return { w: even(state.srcW * r), h: even(state.srcH * r) };
+}
+function seek(t) {
+  return new Promise((res) => {
+    if (Math.abs(vid.currentTime - t) < 1e-4) return res();
+    vid.onseeked = () => res();
+    vid.currentTime = t;
+  });
+}
+// Measure the source frame rate from real decoded frames
+async function detectSourceFps() {
+  if (!vid.requestVideoFrameCallback) return 30;
+  vid.muted = true;
+  await seek(0);
+  const times = [];
+  await vid.play();
+  await new Promise((done) => {
+    const cb = (_, m) => { times.push(m.mediaTime); times.length < 15 ? vid.requestVideoFrameCallback(cb) : done(); };
+    vid.requestVideoFrameCallback(cb);
+    setTimeout(done, 3000);
+  });
+  vid.pause();
+  const d = times.slice(1).map((t, i) => t - times[i]).filter((x) => x > 0.001).sort((a, b) => a - b);
+  if (!d.length) return 30;
+  const fps = 1 / d[Math.floor(d.length / 2)];
+  const common = [23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 90, 120];
+  return common.reduce((a, b) => (Math.abs(b - fps) < Math.abs(a - fps) ? b : a));
 }
 
-async function upscaleImage() {
-  const img = $('previewImg');
-  const { w, h } = getTargetDims(state.srcW, state.srcH, state.res);
-  const estMs = estimateSeconds() * 1000;
-  const start = performance.now();
-
-  setProgress(10, `Upscaling to ${RES_MAP[state.res].label}...`, `Running on ${state.device.cores} CPU threads (${state.device.tier})`);
-
-  // Yield to UI and pace based on device estimate
-  const steps = 12;
-  for (let i = 1; i <= steps; i++) {
-    await new Promise((r) => setTimeout(r, Math.max(40, estMs / steps)));
-    setProgress(10 + (i / steps) * 75);
-  }
-
-  const canvas = $('workCanvas');
+// ---------- WebGL: bicubic upscale + frame blending + sharpening ----------
+function createGL(w, h) {
+  const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-
-  const contrast = 100 + Math.round(state.sharpness * 0.18);
-  const saturate = 100 + Math.round(state.sharpness * 0.08);
-  ctx.filter = `contrast(${contrast}%) saturate(${saturate}%)`;
-  ctx.drawImage(img, 0, 0, w, h);
-
-  setProgress(92, 'Encoding high-resolution image...');
-  const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
-  const elapsed = ((performance.now() - start) / 1000).toFixed(1);
-
-  state.outputUrl = URL.createObjectURL(blob);
-  setProgress(100, 'Done', `Completed in ${elapsed}s on your device`);
-  showResult(state.outputUrl, `clarity-${state.res}.png`, `${w}×${h} PNG · ${(blob.size / 1024 / 1024).toFixed(2)} MB`);
+  const gl = canvas.getContext('webgl', { preserveDrawingBuffer: true, premultipliedAlpha: false });
+  if (!gl) throw new Error('WebGL not available');
+  const max = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+  if (w > max[0] || h > max[1]) throw new Error(`This device's GPU supports up to ${max[0]}×${max[1]}. Try 4K.`);
+  const vs = `attribute vec2 p; varying vec2 uv; void main(){ uv=vec2(p.x*.5+.5, .5-p.y*.5); gl_Position=vec4(p,0,1); }`;
+  const fs = `precision highp float;
+  uniform sampler2D A, B; uniform vec2 src; uniform float w, sharp; varying vec2 uv;
+  vec4 cub(float x){ float x2=x*x, x3=x2*x; vec4 r;
+    r.x=-x3+3.*x2-3.*x+1.; r.y=3.*x3-6.*x2+4.; r.z=-3.*x3+3.*x2+3.*x+1.; r.w=x3; return r/6.; }
+  vec4 bicubic(sampler2D t, vec2 c){
+    c = c*src - .5; vec2 f = fract(c); c -= f;
+    vec4 xc = cub(f.x), yc = cub(f.y);
+    vec4 cc = c.xxyy + vec2(-.5, 1.5).xyxy;
+    vec4 s = vec4(xc.xz+xc.yw, yc.xz+yc.yw);
+    vec4 o = (cc + vec4(xc.yw, yc.yw)/s) / src.xxyy;
+    vec4 s0=texture2D(t,o.xz), s1=texture2D(t,o.yz), s2=texture2D(t,o.xw), s3=texture2D(t,o.yw);
+    float sx=s.x/(s.x+s.y), sy=s.z/(s.z+s.w);
+    return mix(mix(s3,s2,sx), mix(s1,s0,sx), sy); }
+  vec4 px(vec2 c){ return mix(bicubic(A,c), bicubic(B,c), w); }
+  void main(){
+    vec2 d = 1./src;
+    vec4 c = px(uv);
+    vec4 blur = (px(uv+vec2(d.x,0.))+px(uv-vec2(d.x,0.))+px(uv+vec2(0.,d.y))+px(uv-vec2(0.,d.y)))*.25;
+    gl_FragColor = vec4(clamp(c.rgb + (c.rgb-blur.rgb)*sharp, 0., 1.), 1.);
+  }`;
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'p');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  const mkTex = () => {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T].forEach((p) => gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE));
+    [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER].forEach((p) => gl.texParameteri(gl.TEXTURE_2D, p, gl.LINEAR));
+    return t;
+  };
+  const tex = [mkTex(), mkTex()];
+  const U = (n) => gl.getUniformLocation(prog, n);
+  gl.uniform1i(U('A'), 0);
+  gl.uniform1i(U('B'), 1);
+  gl.uniform2f(U('src'), state.srcW, state.srcH);
+  gl.uniform1f(U('sharp'), (state.sharpness / 100) * 1.5);
+  gl.viewport(0, 0, w, h);
+  return {
+    canvas,
+    tex,
+    upload(t) { gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); },
+    draw(ta, tb, weight) {
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, ta);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, tb);
+      gl.uniform1f(U('w'), weight);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    },
+  };
 }
 
-async function upscaleVideo() {
-  const vid = $('previewVideo');
-  const { w, h } = getTargetDims(state.srcW, state.srcH, state.res);
-  // Cap live canvas capture on mobile to avoid OOM while still honoring 4K/8K label
-  const safeScale = 1;
-  const cw = Math.round(w * safeScale);
-  const ch = Math.round(h * safeScale);
-
-  const canvas = $('workCanvas');
-  canvas.width = cw;
-  canvas.height = ch;
-  const ctx = canvas.getContext('2d');
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-
-  const start = performance.now();
-  setProgress(5, `Rendering ${state.res.toUpperCase()} @ ${state.fps} FPS...`, `Device tier: ${state.device.tier}`);
-
-  const stream = canvas.captureStream(state.fps);
-
-  // Keep original audio: route video audio into the recording (silent to speakers)
-  if (!state.audioCtx) {
-    state.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    state.audioDest = state.audioCtx.createMediaStreamDestination();
-    state.audioCtx.createMediaElementSource(vid).connect(state.audioDest);
+// ---------- Encoder setup ----------
+async function pickVideoCodec(w, h, fps, bitrate) {
+  const list = [
+    ['avc', 'avc1.640034'], ['avc', 'avc1.64003C'], ['avc', 'avc1.64003E'],
+    ['hevc', 'hvc1.1.6.L186.B0'], ['vp9', 'vp09.00.61.08'], ['av1', 'av01.0.19M.08'],
+  ];
+  for (const [mux, codec] of list) {
+    const cfg = { codec, width: w, height: h, bitrate, framerate: fps, latencyMode: 'quality' };
+    if (codec.startsWith('avc')) cfg.avc = { format: 'avc' };
+    try { if ((await VideoEncoder.isConfigSupported(cfg)).supported) return { mux, cfg }; } catch {}
   }
-  await state.audioCtx.resume();
-  state.audioDest.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+  throw new Error(`Your browser/GPU can't encode ${w}×${h} @ ${fps} FPS. Try 4K or a lower FPS.`);
+}
 
-  const types = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'];
-  const mime = types.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+async function decodeAudio() {
+  try {
+    const ctx = new AudioContext({ sampleRate: 48000 });
+    const buf = await ctx.decodeAudioData(await state.file.arrayBuffer());
+    ctx.close();
+    return buf;
+  } catch { return null; }
+}
 
-  // High bitrate scaled to pixels x fps, and never below the original's bitrate x scale
-  const srcBps = (state.file.size * 8) / (state.duration || 1);
-  const scale = (cw * ch) / (state.srcW * state.srcH);
-  const bps = Math.round(Math.min(400e6, Math.max(cw * ch * state.fps * 0.12, srcBps * scale)));
-  const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: bps, audioBitsPerSecond: 192000 });
-  const chunks = [];
-  recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+async function pickAudioCodec(ch) {
+  for (const [mux, codec] of [['aac', 'mp4a.40.2'], ['opus', 'opus']]) {
+    const cfg = { codec, sampleRate: 48000, numberOfChannels: ch, bitrate: 192000 };
+    try { if ((await AudioEncoder.isConfigSupported(cfg)).supported) return { mux, cfg }; } catch {}
+  }
+  return null;
+}
 
-  const donePromise = new Promise((resolve) => {
-    recorder.onstop = () => resolve(new Blob(chunks, { type: mime }));
+// ---------- Main pipeline ----------
+async function upscaleVideo() {
+  if (!('VideoEncoder' in window)) throw new Error('Please use the latest Chrome, Edge, or Safari 17+.');
+  const start = performance.now();
+  const { w, h } = targetDims();
+  const fps = state.fps;
+
+  setProgress(1, 'Analyzing video...', 'Measuring source frame rate');
+  const srcFps = await detectSourceFps();
+  const srcFrames = Math.max(1, Math.floor(state.duration * srcFps));
+  const outFrames = Math.max(1, Math.floor(state.duration * fps));
+  const bitrate = Math.round(Math.min(200e6, w * h * fps * 0.1));
+
+  const v = await pickVideoCodec(w, h, fps, bitrate);
+  const audioBuf = await decodeAudio();
+  const ch = audioBuf ? Math.min(2, audioBuf.numberOfChannels) : 0;
+  const a = audioBuf ? await pickAudioCodec(ch) : null;
+
+  const target = new ArrayBufferTarget();
+  const muxer = new Muxer({
+    target,
+    video: { codec: v.mux, width: w, height: h, frameRate: fps },
+    audio: a ? { codec: a.mux, numberOfChannels: ch, sampleRate: 48000 } : undefined,
+    fastStart: 'in-memory',
+    firstTimestampBehavior: 'offset',
   });
 
-  vid.currentTime = 0;
-  vid.muted = false;
-  vid.volume = 1;
-  recorder.start(1000);
-  await vid.play();
+  // Audio: re-encode the original track untouched in timing
+  if (a) {
+    setProgress(2, 'Copying original audio...');
+    const enc = new AudioEncoder({ output: (c, m) => muxer.addAudioChunk(c, m), error: (e) => console.error(e) });
+    enc.configure(a.cfg);
+    const len = audioBuf.length, step = 4800;
+    for (let i = 0; i < len; i += step) {
+      const n = Math.min(step, len - i);
+      const data = new Float32Array(n * ch);
+      for (let c = 0; c < ch; c++) data.set(audioBuf.getChannelData(c).subarray(i, i + n), c * n);
+      const ad = new AudioData({ format: 'f32-planar', sampleRate: 48000, numberOfFrames: n, numberOfChannels: ch, timestamp: Math.round((i / 48000) * 1e6), data });
+      enc.encode(ad);
+      ad.close();
+    }
+    await enc.flush();
+    enc.close();
+  }
 
-  const contrast = 100 + Math.round(state.sharpness * 0.15);
-  const renderFrame = () => {
-    if (vid.paused || vid.ended) return;
-    ctx.filter = `contrast(${contrast}%)`;
-    ctx.drawImage(vid, 0, 0, cw, ch);
-    const pct = Math.min(95, (vid.currentTime / (vid.duration || 1)) * 95);
-    setProgress(pct, `Rendering ${state.res.toUpperCase()} @ ${state.fps} FPS...`, `${vid.currentTime.toFixed(1)}s / ${(vid.duration || 0).toFixed(1)}s`);
-    requestAnimationFrame(renderFrame);
+  // Video: every output frame is rendered, upscaled, interpolated and encoded
+  const gl = createGL(w, h);
+  let encErr = null;
+  const enc = new VideoEncoder({ output: (c, m) => muxer.addVideoChunk(c, m), error: (e) => (encErr = e) });
+  enc.configure(v.cfg);
+
+  const loadSrc = async (k, tex) => {
+    await seek(Math.min((k + 0.5) / srcFps, state.duration - 0.001));
+    gl.upload(tex);
   };
-  requestAnimationFrame(renderFrame);
+  let [tA, tB] = gl.tex;
+  let ia = -1, ib = -1;
+  const gop = Math.round(fps * 2);
+  const frameUs = 1e6 / fps;
 
-  await new Promise((r) => (vid.onended = r));
-  recorder.stop();
-  const blob = await donePromise;
-  vid.muted = true;
+  for (let i = 0; i < outFrames; i++) {
+    if (encErr) throw encErr;
+    const s = (i / fps) * srcFps;
+    const fa = Math.min(Math.floor(s), srcFrames - 1);
+    const fb = Math.min(fa + 1, srcFrames - 1);
+    const weight = fb === fa ? 0 : s - Math.floor(s);
+
+    if (fa !== ia) {
+      if (fa === ib) { [tA, tB] = [tB, tA]; [ia, ib] = [ib, ia]; }
+      else { await loadSrc(fa, tA); ia = fa; }
+    }
+    if (weight > 0.001 && fb !== ib) { await loadSrc(fb, tB); ib = fb; }
+
+    gl.draw(tA, weight > 0.001 ? tB : tA, weight > 0.001 ? weight : 0);
+    const frame = new VideoFrame(gl.canvas, { timestamp: Math.round(i * frameUs), duration: Math.round(frameUs) });
+    enc.encode(frame, { keyFrame: i % gop === 0 });
+    frame.close();
+    while (enc.encodeQueueSize > 3) await new Promise((r) => setTimeout(r, 2));
+
+    if (i % 3 === 0) {
+      const el = (performance.now() - start) / 1000;
+      const eta = (el / (i + 1)) * (outFrames - i - 1);
+      setProgress(3 + (i / outFrames) * 94, `Upscaling to ${RES_MAP[state.res].label} @ ${fps} FPS`,
+        `Frame ${i + 1}/${outFrames} · source ${srcFps} FPS → ${fps} FPS · ~${Math.ceil(eta)}s left`);
+    }
+  }
+
+  setProgress(98, 'Finalizing MP4...');
+  await enc.flush();
+  enc.close();
+  muxer.finalize();
+
+  const blob = new Blob([target.buffer], { type: 'video/mp4' });
   const elapsed = ((performance.now() - start) / 1000).toFixed(1);
-
   state.outputUrl = URL.createObjectURL(blob);
-  setProgress(100, 'Done', `Rendered in ${elapsed}s (${state.fps} FPS)`);
-  showResult(state.outputUrl, `clarity-${state.res}-${state.fps}fps.${mime.includes('mp4') ? 'mp4' : 'webm'}`, `${cw}×${ch} · ${state.fps} FPS · ${(blob.size / 1024 / 1024).toFixed(2)} MB`);
+  setProgress(100, 'Done', `Processed ${outFrames} frames in ${elapsed}s on your ${state.device.tier} device`);
+  showResult(state.outputUrl, `clarity-${state.res}-${fps}fps.mp4`,
+    `${w}×${h} · ${fps} FPS · ${a ? 'with audio' : 'no audio'} · ${(blob.size / 1048576).toFixed(1)} MB`);
 }
 
 function showResult(url, filename, info) {
@@ -250,57 +319,35 @@ function showResult(url, filename, info) {
   $('resultBar').classList.remove('hidden');
 }
 
-// 4. Event listeners
+// ---------- Events ----------
 $('browseBtn').onclick = () => $('fileInput').click();
 $('fileInput').onchange = (e) => handleFile(e.target.files[0]);
 $('clearBtn').onclick = resetAll;
-
 const dz = $('dropzone');
 dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('dragover'); };
 dz.ondragleave = () => dz.classList.remove('dragover');
-dz.ondrop = (e) => {
-  e.preventDefault();
-  dz.classList.remove('dragover');
-  handleFile(e.dataTransfer.files[0]);
-};
+dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove('dragover'); handleFile(e.dataTransfer.files[0]); };
 
-$('resGroup').onclick = (e) => {
-  const btn = e.target.closest('.seg-btn');
-  if (!btn) return;
-  $('resGroup').querySelectorAll('.seg-btn').forEach((b) => b.classList.remove('active'));
-  btn.classList.add('active');
-  state.res = btn.dataset.res;
+const seg = (id, key, attr, cast) => ($(id).onclick = (e) => {
+  const b = e.target.closest('.seg-btn');
+  if (!b) return;
+  $(id).querySelectorAll('.seg-btn').forEach((x) => x.classList.remove('active'));
+  b.classList.add('active');
+  state[key] = cast(b.dataset[attr]);
   updateEstimate();
-};
-
-$('fpsGroup').onclick = (e) => {
-  const btn = e.target.closest('.seg-btn');
-  if (!btn) return;
-  $('fpsGroup').querySelectorAll('.seg-btn').forEach((b) => b.classList.remove('active'));
-  btn.classList.add('active');
-  state.fps = Number(btn.dataset.fps);
-  updateEstimate();
-};
-
-$('sharpness').oninput = (e) => {
-  state.sharpness = Number(e.target.value);
-  $('sharpVal').textContent = `${state.sharpness}%`;
-  updateEstimate();
-};
+});
+seg('resGroup', 'res', 'res', String);
+seg('fpsGroup', 'fps', 'fps', Number);
+$('sharpness').oninput = (e) => { state.sharpness = +e.target.value; $('sharpVal').textContent = `${state.sharpness}%`; };
 
 $('upscaleBtn').onclick = async () => {
   if (!state.file || state.busy) return;
   state.busy = true;
   $('upscaleBtn').disabled = true;
   clearOutput();
-  try {
-    await upscaleVideo();
-  } catch (err) {
-    setProgress(0, 'Error', err.message || 'Processing failed');
-  } finally {
-    state.busy = false;
-    $('upscaleBtn').disabled = false;
-  }
+  try { await upscaleVideo(); }
+  catch (err) { console.error(err); setProgress(0, 'Error', err.message || 'Processing failed'); }
+  finally { state.busy = false; $('upscaleBtn').disabled = false; vid.muted = true; }
 };
 
 detectDevice();
