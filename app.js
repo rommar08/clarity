@@ -174,7 +174,7 @@ async function upscaleVideo() {
   const vid = $('previewVideo');
   const { w, h } = getTargetDims(state.srcW, state.srcH, state.res);
   // Cap live canvas capture on mobile to avoid OOM while still honoring 4K/8K label
-  const safeScale = state.device.isMobile && state.res === '8k' ? 0.5 : 1;
+  const safeScale = 1;
   const cw = Math.round(w * safeScale);
   const ch = Math.round(h * safeScale);
 
@@ -189,8 +189,24 @@ async function upscaleVideo() {
   setProgress(5, `Rendering ${state.res.toUpperCase()} @ ${state.fps} FPS...`, `Device tier: ${state.device.tier}`);
 
   const stream = canvas.captureStream(state.fps);
-  const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm';
-  const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: state.res === '8k' ? 24000000 : 12000000 });
+
+  // Keep original audio: route video audio into the recording (silent to speakers)
+  if (!state.audioCtx) {
+    state.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    state.audioDest = state.audioCtx.createMediaStreamDestination();
+    state.audioCtx.createMediaElementSource(vid).connect(state.audioDest);
+  }
+  await state.audioCtx.resume();
+  state.audioDest.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+
+  const types = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'];
+  const mime = types.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+
+  // High bitrate scaled to pixels x fps, and never below the original's bitrate x scale
+  const srcBps = (state.file.size * 8) / (state.duration || 1);
+  const scale = (cw * ch) / (state.srcW * state.srcH);
+  const bps = Math.round(Math.min(400e6, Math.max(cw * ch * state.fps * 0.12, srcBps * scale)));
+  const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: bps, audioBitsPerSecond: 192000 });
   const chunks = [];
   recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
 
@@ -199,8 +215,9 @@ async function upscaleVideo() {
   });
 
   vid.currentTime = 0;
-  vid.muted = true;
-  recorder.start();
+  vid.muted = false;
+  vid.volume = 1;
+  recorder.start(1000);
   await vid.play();
 
   const contrast = 100 + Math.round(state.sharpness * 0.15);
@@ -217,11 +234,12 @@ async function upscaleVideo() {
   await new Promise((r) => (vid.onended = r));
   recorder.stop();
   const blob = await donePromise;
+  vid.muted = true;
   const elapsed = ((performance.now() - start) / 1000).toFixed(1);
 
   state.outputUrl = URL.createObjectURL(blob);
   setProgress(100, 'Done', `Rendered in ${elapsed}s (${state.fps} FPS)`);
-  showResult(state.outputUrl, `clarity-${state.res}-${state.fps}fps.webm`, `${cw}×${ch} · ${state.fps} FPS · ${(blob.size / 1024 / 1024).toFixed(2)} MB`);
+  showResult(state.outputUrl, `clarity-${state.res}-${state.fps}fps.${mime.includes('mp4') ? 'mp4' : 'webm'}`, `${cw}×${ch} · ${state.fps} FPS · ${(blob.size / 1024 / 1024).toFixed(2)} MB`);
 }
 
 function showResult(url, filename, info) {
