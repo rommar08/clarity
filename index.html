@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CLARITY — Minimalist 4K / 8K Video Upscaler</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <span>CLARITY</span>
+    </div>
+    <div class="device-pill" id="devicePill" title="Detected local hardware">
+      Detecting device...
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>Video Upscaler</h1>
+      <p>Upscale low-resolution videos to 4K or 8K at 30, 60, or 120 FPS. Processing speed adapts to your phone or laptop specs.</p>
+    </section>
+
+    <section class="workspace">
+      <!-- Upload / Preview Panel -->
+      <div class="panel preview-panel">
+        <div class="dropzone" id="dropzone">
+          <input type="file" id="fileInput" accept="video/*" hidden />
+          <div class="drop-content" id="dropContent">
+            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M12 16V4m0 0l-4 4m4-4l4 4M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <p class="drop-title">Drop your video here</p>
+            <p class="drop-sub">or <button type="button" class="link-btn" id="browseBtn">browse video</button> (MP4, WebM, MOV)</p>
+          </div>
+
+          <div class="media-stage hidden" id="mediaStage">
+            <video id="previewVideo" controls playsinline muted></video>
+            <div class="media-meta" id="mediaMeta"></div>
+            <button type="button" class="icon-btn" id="clearBtn" title="Remove file">&times;</button>
+          </div>
+        </div>
+
+        <!-- Progress & Result -->
+        <div class="status-box hidden" id="statusBox">
+          <div class="status-row">
+            <span id="statusText">Processing...</span>
+            <span id="statusPct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="progressFill"></div>
+          </div>
+          <div class="status-sub" id="statusSub"></div>
+        </div>
+
+        <div class="result-bar hidden" id="resultBar">
+          <div class="result-info" id="resultInfo"></div>
+          <a id="downloadLink" class="btn primary" download>Download Output</a>
+        </div>
+      </div>
+
+      <!-- Controls Panel -->
+      <aside class="panel controls-panel">
+        <div class="control-group">
+          <label class="label">Target Resolution</label>
+          <div class="segmented" id="resGroup">
+            <button type="button" class="seg-btn active" data-res="4k">4K <span>3840&times;2160</span></button>
+            <button type="button" class="seg-btn" data-res="8k">8K <span>7680&times;4320</span></button>
+          </div>
+        </div>
+
+        <div class="control-group" id="fpsGroupWrap">
+          <label class="label">Frame Rate</label>
+          <div class="segmented three" id="fpsGroup">
+            <button type="button" class="seg-btn" data-fps="30">30 FPS</button>
+            <button type="button" class="seg-btn active" data-fps="60">60 FPS</button>
+            <button type="button" class="seg-btn" data-fps="120">120 FPS</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="label-row">
+            <label class="label" for="sharpness">Detail Enhancement</label>
+            <span class="val" id="sharpVal">35%</span>
+          </div>
+          <input type="range" id="sharpness" min="0" max="100" value="35" />
+        </div>
+
+        <div class="specs-card">
+          <div class="specs-header">
+            <span>Device Performance</span>
+            <span class="tier-badge" id="tierBadge">--</span>
+          </div>
+          <div class="specs-grid">
+            <div><span>CPU</span><strong id="specCpu">--</strong></div>
+            <div><span>RAM</span><strong id="specRam">--</strong></div>
+            <div><span>GPU</span><strong id="specGpu">--</strong></div>
+            <div><span>Est. Time</span><strong id="specEst">--</strong></div>
+          </div>
+        </div>
+
+        <button type="button" class="btn primary full" id="upscaleBtn" disabled>
+          Start Upscaling
+        </button>
+      </aside>
+    </section>
+  </main>
+
+  <canvas id="workCanvas" hidden></canvas>
+  <script src="app.js"></script>
+</body>
+</html>
