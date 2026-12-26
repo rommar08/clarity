@@ -55,6 +55,11 @@
           <div class="status-sub" id="statusSub"></div>
         </div>
 
+        <div class="compare hidden" id="compare">
+          <figure><canvas id="beforeCv" width="320" height="320"></canvas><figcaption>Before</figcaption></figure>
+          <figure><canvas id="afterCv" width="320" height="320"></canvas><figcaption>After</figcaption></figure>
+        </div>
+
         <div class="result-bar hidden" id="resultBar">
           <div class="result-info" id="resultInfo"></div>
           <a id="downloadLink" class="btn primary" download>Download Output</a>
@@ -87,6 +92,8 @@
           </div>
           <input type="range" id="sharpness" min="0" max="100" value="35" />
         </div>
+
+        <label class="toggle"><input type="checkbox" id="aiToggle" checked /> AI Upscale (ESRGAN) — best quality, slower</label>
 
         <div class="specs-card">
           <div class="specs-header">

@@ -30,7 +30,7 @@ function detectDevice() {
 
 function estimateSeconds() {
   const frames = Math.min(state.duration || 5, 600) * state.fps;
-  const px = state.res === '8k' ? 4 : 1;
+  const px = (state.res === '8k' ? 4 : 1) * ($('aiToggle').checked ? 15 : 1);
   return Math.max(2, Math.round(frames * 0.03 * px * state.device.mult));
 }
 function updateEstimate() {
@@ -81,9 +81,12 @@ function setProgress(pct, text, sub) {
 // ---------- Helpers ----------
 const even = (n) => Math.round(n / 2) * 2;
 function targetDims() {
-  const m = RES_MAP[state.res];
-  const r = Math.min(m.w / state.srcW, m.h / state.srcH);
-  return { w: even(state.srcW * r), h: even(state.srcH * r) };
+  // Always a FULL 4K/8K frame (orientation-matched); video is fitted inside, black bars if aspect differs
+  const [W, H] = state.res === '8k' ? [7680, 4320] : [3840, 2160];
+  const portrait = state.srcH > state.srcW;
+  const w = portrait ? H : W, h = portrait ? W : H;
+  const r = Math.min(w / state.srcW, h / state.srcH);
+  return { w, h, fx: (state.srcW * r) / w, fy: (state.srcH * r) / h };
 }
 function seek(t) {
   return new Promise((res) => {
@@ -113,7 +116,7 @@ async function detectSourceFps() {
 }
 
 // ---------- WebGL: bicubic upscale + frame blending + sharpening ----------
-function createGL(w, h) {
+function createGL(w, h, fx = 1, fy = 1) {
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -121,9 +124,9 @@ function createGL(w, h) {
   if (!gl) throw new Error('WebGL not available');
   const max = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
   if (w > max[0] || h > max[1]) throw new Error(`This device's GPU supports up to ${max[0]}×${max[1]}. Try 4K.`);
-  const vs = `attribute vec2 p; varying vec2 uv; void main(){ uv=vec2(p.x*.5+.5, .5-p.y*.5); gl_Position=vec4(p,0,1); }`;
+  const vs = `attribute vec2 p; varying vec2 uv0; void main(){ uv0=vec2(p.x*.5+.5, .5-p.y*.5); gl_Position=vec4(p,0,1); }`;
   const fs = `precision highp float;
-  uniform sampler2D A, B; uniform vec2 src; uniform float w, sharp; varying vec2 uv;
+  uniform sampler2D A, B; uniform vec2 src, fit; uniform float w, sharp; varying vec2 uv0;
   vec4 cub(float x){ float x2=x*x, x3=x2*x; vec4 r;
     r.x=-x3+3.*x2-3.*x+1.; r.y=3.*x3-6.*x2+4.; r.z=-3.*x3+3.*x2+3.*x+1.; r.w=x3; return r/6.; }
   vec4 bicubic(sampler2D t, vec2 c){
@@ -137,6 +140,8 @@ function createGL(w, h) {
     return mix(mix(s3,s2,sx), mix(s1,s0,sx), sy); }
   vec4 px(vec2 c){ return mix(bicubic(A,c), bicubic(B,c), w); }
   void main(){
+    vec2 uv = (uv0 - .5) / fit + .5;
+    if (uv.x < 0. || uv.y < 0. || uv.x > 1. || uv.y > 1.) { gl_FragColor = vec4(0.,0.,0.,1.); return; }
     vec2 d = 1./src;
     vec4 c = px(uv);
     vec4 blur = (px(uv+vec2(d.x,0.))+px(uv-vec2(d.x,0.))+px(uv+vec2(0.,d.y))+px(uv-vec2(0.,d.y)))*.25;
@@ -165,12 +170,14 @@ function createGL(w, h) {
   gl.uniform1i(U('A'), 0);
   gl.uniform1i(U('B'), 1);
   gl.uniform2f(U('src'), state.srcW, state.srcH);
+  gl.uniform2f(U('fit'), fx, fy);
   gl.uniform1f(U('sharp'), (state.sharpness / 100) * 1.5);
   gl.viewport(0, 0, w, h);
   return {
     canvas,
     tex,
-    upload(t) { gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vid); },
+    upload(t, src = vid) { gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src); },
+    setSrc(sw, sh) { gl.uniform2f(U('src'), sw, sh); },
     draw(ta, tb, weight) {
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, ta);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, tb);
@@ -215,7 +222,7 @@ async function pickAudioCodec(ch) {
 async function upscaleVideo() {
   if (!('VideoEncoder' in window)) throw new Error('Please use the latest Chrome, Edge, or Safari 17+.');
   const start = performance.now();
-  const { w, h } = targetDims();
+  const { w, h, fx, fy } = targetDims();
   const fps = state.fps;
 
   setProgress(1, 'Analyzing video...', 'Measuring source frame rate');
@@ -257,14 +264,45 @@ async function upscaleVideo() {
   }
 
   // Video: every output frame is rendered, upscaled, interpolated and encoded
-  const gl = createGL(w, h);
+  const gl = createGL(w, h, fx, fy);
   let encErr = null;
   const enc = new VideoEncoder({ output: (c, m) => muxer.addVideoChunk(c, m), error: (e) => (encErr = e) });
   enc.configure(v.cfg);
 
+  // AI super-resolution (ESRGAN via TensorFlow.js), loaded on demand
+  let ai = null, aiCanvas = null;
+  if ($('aiToggle').checked) {
+    setProgress(2, 'Loading AI model...', 'First time downloads the ESRGAN model');
+    const scale = Math.min(state.srcW, state.srcH) < 720 ? 4 : 2;
+    const [{ default: Upscaler }, { default: model }] = await Promise.all([
+      import('https://esm.sh/upscaler@1.0.0-beta.19'),
+      import(`https://esm.sh/@upscalerjs/esrgan-slim@1.0.0-beta.12/${scale}x`),
+    ]);
+    ai = new Upscaler({ model });
+    aiCanvas = document.createElement('canvas');
+    aiCanvas.width = state.srcW * scale;
+    aiCanvas.height = state.srcH * scale;
+    gl.setSrc(aiCanvas.width, aiCanvas.height);
+  }
+  const aiCtx = aiCanvas && aiCanvas.getContext('2d');
+  const grab = document.createElement('canvas');
+  grab.width = state.srcW; grab.height = state.srcH;
+  const grabCtx = grab.getContext('2d');
+
   const loadSrc = async (k, tex) => {
     await seek(Math.min((k + 0.5) / srcFps, state.duration - 0.001));
-    gl.upload(tex);
+    if (!ai) return gl.upload(tex);
+    grabCtx.drawImage(vid, 0, 0);
+    const t = await ai.upscale(grab, { output: 'tensor', patchSize: 128, padding: 4 });
+    const [h2, w2] = t.shape;
+    const d = await t.data();
+    t.dispose();
+    const img = aiCtx.createImageData(w2, h2);
+    for (let p = 0, q = 0; p < d.length; p += 3, q += 4) {
+      img.data[q] = d[p]; img.data[q + 1] = d[p + 1]; img.data[q + 2] = d[p + 2]; img.data[q + 3] = 255;
+    }
+    aiCtx.putImageData(img, 0, 0);
+    gl.upload(tex, aiCanvas);
   };
   let [tA, tB] = gl.tex;
   let ia = -1, ib = -1;
@@ -272,6 +310,7 @@ async function upscaleVideo() {
   const frameUs = 1e6 / fps;
 
   for (let i = 0; i < outFrames; i++) {
+    if (state.abort) { enc.close(); throw new Error('Stopped by user'); }
     if (encErr) throw encErr;
     const s = (i / fps) * srcFps;
     const fa = Math.min(Math.floor(s), srcFrames - 1);
@@ -291,6 +330,7 @@ async function upscaleVideo() {
     while (enc.encodeQueueSize > 3) await new Promise((r) => setTimeout(r, 2));
 
     if (i % 3 === 0) {
+      drawCompare(gl.canvas);
       const el = (performance.now() - start) / 1000;
       const eta = (el / (i + 1)) * (outFrames - i - 1);
       setProgress(3 + (i / outFrames) * 94, `Upscaling to ${RES_MAP[state.res].label} @ ${fps} FPS`,
@@ -309,6 +349,16 @@ async function upscaleVideo() {
   setProgress(100, 'Done', `Processed ${outFrames} frames in ${elapsed}s on your ${state.device.tier} device`);
   showResult(state.outputUrl, `clarity-${state.res}-${fps}fps.mp4`,
     `${w}×${h} · ${fps} FPS · ${a ? 'with audio' : 'no audio'} · ${(blob.size / 1048576).toFixed(1)} MB`);
+}
+
+// Before/After: same zoomed center crop so the detail difference is visible
+function drawCompare(out) {
+  $('compare').classList.remove('hidden');
+  const zoom = 0.35;
+  [[$('beforeCv'), vid, state.srcW, state.srcH], [$('afterCv'), out, out.width, out.height]].forEach(([cv, src, sw, sh]) => {
+    const cw = sw * zoom, ch = sh * zoom;
+    cv.getContext('2d').drawImage(src, (sw - cw) / 2, (sh - ch) / 2, cw, ch, 0, 0, cv.width, cv.height);
+  });
 }
 
 function showResult(url, filename, info) {
@@ -341,13 +391,15 @@ seg('fpsGroup', 'fps', 'fps', Number);
 $('sharpness').oninput = (e) => { state.sharpness = +e.target.value; $('sharpVal').textContent = `${state.sharpness}%`; };
 
 $('upscaleBtn').onclick = async () => {
-  if (!state.file || state.busy) return;
+  if (state.busy) { state.abort = true; return; }
+  if (!state.file) return;
   state.busy = true;
-  $('upscaleBtn').disabled = true;
+  state.abort = false;
+  $('upscaleBtn').textContent = 'Stop';
   clearOutput();
   try { await upscaleVideo(); }
-  catch (err) { console.error(err); setProgress(0, 'Error', err.message || 'Processing failed'); }
-  finally { state.busy = false; $('upscaleBtn').disabled = false; vid.muted = true; }
+  catch (err) { console.error(err); setProgress(0, state.abort ? 'Stopped' : 'Error', err.message || 'Processing failed'); }
+  finally { state.busy = false; $('upscaleBtn').textContent = 'Start Upscaling'; vid.muted = true; }
 };
 
 detectDevice();

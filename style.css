@@ -409,3 +409,10 @@ input[type="range"] {
     padding: 8px 16px 36px;
   }
 }
+
+.compare { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+.compare figure { margin: 0; }
+.compare canvas { width: 100%; aspect-ratio: 1; border-radius: 8px; border: 1px solid var(--border); background: #000; display: block; }
+.compare figcaption { font-size: 0.75rem; color: var(--muted); text-align: center; margin-top: 4px; }
+.toggle { display: flex; gap: 8px; align-items: center; font-size: 0.85rem; cursor: pointer; }
+.toggle input { accent-color: var(--accent); width: 16px; height: 16px; }
